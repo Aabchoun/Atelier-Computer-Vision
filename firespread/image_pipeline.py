@@ -227,10 +227,17 @@ def _pixel_size_m(transform, crs, shape) -> float:
 # ---------------------------------------------------------------------------------------------
 def detect_fire(image: SatImage, fire_model: str | Path | None = None, swir2_min: float = 0.25, ratio: float = 1.4) -> tuple[np.ndarray, str]:
     """Fire probability (H, W) and the method used."""
-    if fire_model and Path(fire_model).exists() and image.has(*PIPELINE_BANDS):
+    model = None
+    if fire_model and Path(fire_model).exists():
         from firespread.common.nn import load_checkpoint, predict_proba
 
         model, meta = load_checkpoint(fire_model)
+        missing = [b for b in meta["inputs"] if not image.has(b)]
+        if missing:
+            image.notes.append(f"the fire U-Net needs bands {missing} that the image lacks: SWIR baseline used "
+                               "(download_s2.py fetches all 12 bands).")
+            model = None
+    if model is not None:
         x = np.stack([image.band(b) for b in meta["inputs"]])
         prob = predict_proba(model, x, meta.get("mean"), meta.get("std"))
         method = "fire U-Net"
@@ -293,6 +300,8 @@ class Weather:
     t2m: float  # degC, daily maximum
     rh: float  # %, daily minimum
     source: str = "manual"
+    precip: float = float("nan")  # mm, daily total (NaN = unknown: the model gets its training mean)
+    t2m_min: float = float("nan")  # degC, daily minimum
 
     @property
     def uv(self) -> tuple[float, float]:
@@ -326,7 +335,7 @@ def fetch_weather(lon: float, lat: float, day: date) -> Weather:
     url = "https://api.open-meteo.com/v1/forecast" if recent else "https://archive-api.open-meteo.com/v1/archive"
     data = _get_json(url, {
         "latitude": round(lat, 4), "longitude": round(lon, 4), "start_date": day.isoformat(), "end_date": day.isoformat(),
-        "hourly": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m",
+        "hourly": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,precipitation",
         "wind_speed_unit": "ms", "timezone": "auto",
     })
     hourly = {k: np.array([np.nan if v is None else v for v in vals], float) for k, vals in data["hourly"].items() if k != "time"}
@@ -336,7 +345,9 @@ def fetch_weather(lon: float, lat: float, day: date) -> Weather:
     # mean direction = direction of the mean "from" vector
     mean_from = np.degrees(np.arctan2(np.nanmean(speed * np.sin(direction)), np.nanmean(speed * np.cos(direction)))) % 360
     return Weather(float(np.nanmean(speed)), float(mean_from), float(np.nanmax(hourly["temperature_2m"])),
-                   float(np.nanmin(hourly["relative_humidity_2m"])), source="Open-Meteo " + ("forecast" if recent else "ERA5 archive"))
+                   float(np.nanmin(hourly["relative_humidity_2m"])), source="Open-Meteo " + ("forecast" if recent else "ERA5 archive"),
+                   precip=float(np.nansum(hourly["precipitation"])) if "precipitation" in hourly else float("nan"),
+                   t2m_min=float(np.nanmin(hourly["temperature_2m"])))
 
 
 def fetch_elevation(image: SatImage, factor: int, max_points: int = 2500) -> np.ndarray:
@@ -390,7 +401,8 @@ class Result:
             "spread forecast": self.spread_method,
             "burning cells today (1 km²)": today,
             "weather": f"{self.weather.source}: wind {self.weather.wind_speed:.1f} m/s from {self.weather.wind_from:.0f}°, "
-                       f"Tmax {self.weather.t2m:.1f} °C, RHmin {self.weather.rh:.0f} %",
+                       f"Tmax {self.weather.t2m:.1f} °C, Tmin {self.weather.t2m_min:.1f} °C, RHmin {self.weather.rh:.0f} %, "
+                       f"rain {self.weather.precip:.1f} mm",
         }
         for d, prob in enumerate(self.spread, start=1):
             mask = np.nan_to_num(prob) >= self.threshold
@@ -472,6 +484,8 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
         "elevation": elevation.astype(np.float32),
         "slope": slope.astype(np.float32),
         "ndvi": ndvi,
+        "precip": np.full(shape, weather.precip, np.float32),
+        "t2m_min": np.full(shape, weather.t2m_min, np.float32),
         "valid": valid.astype(np.float32),
     }
 

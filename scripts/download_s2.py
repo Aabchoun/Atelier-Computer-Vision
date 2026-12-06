@@ -10,9 +10,9 @@
     python scripts/analyse_image.py data/images/portugal/*.tif
 
 Source: the Earth Search STAC catalogue (Element 84) of the Sentinel-2 L2A Cloud-Optimised GeoTIFFs on AWS.
-Only the window of the bounding box is read, not the whole 110 km tile. The seven bands the fire U-Net
-was trained on (B2 B3 B4 B8 B8A B11 B12) are written as one GeoTIFF per band, converted to reflectance
-(0-1), at their native resolution (10 m or 20 m; analyse_image.py puts them on one 10 m grid).
+Only the window of the bounding box is read, not the whole 110 km tile. The 12 Sentinel-2 bands
+(B1-B12 without B10, as in Sen2Fire) are written as one GeoTIFF per band, converted to reflectance (0-1),
+at their native resolution (10, 20 or 60 m; analyse_image.py puts them on one 10 m grid).
 Needs rasterio and pyproj: pip install -e ".[geo]".
 """
 
@@ -35,11 +35,16 @@ STAC = "https://earth-search.aws.element84.com/v1/search"
 COLLECTION = "sentinel-2-l2a"
 # band -> Earth Search v1 asset keys (common names, then the band code used by some catalogues)
 ASSETS = {
+    "B1": ("coastal", "B01"),
     "B2": ("blue", "B02"),
     "B3": ("green", "B03"),
     "B4": ("red", "B04"),
+    "B5": ("rededge1", "B05"),
+    "B6": ("rededge2", "B06"),
+    "B7": ("rededge3", "B07"),
     "B8": ("nir", "B08"),
     "B8A": ("nir08", "B8A"),
+    "B9": ("nir09", "B09"),
     "B11": ("swir16", "B11"),
     "B12": ("swir22", "B12"),
 }

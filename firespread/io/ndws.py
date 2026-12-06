@@ -11,6 +11,8 @@ model trained here takes exactly what the environment / vegetation / fire agents
     elevation   <- elevation (m)
     slope       <- computed from elevation at 1 km, same formula as the environment agent
     ndvi        <- NDVI (scaled by 1e4 in the dataset) -> -1..1
+    precip      <- pr (daily precipitation, mm)              (v3: Open-Meteo gives it anywhere)
+    t2m_min     <- tmmn (daily min, K) -> degC                (v3)
     target      <- FireMask (1 / 0 / -1 = ignored by the loss and the metrics)
 
 Raw TFRecords are read with the pure-Python `tfrecord` package (no TensorFlow), then cached as one
@@ -27,9 +29,9 @@ from firespread.agents.environment.agent import slope_aspect
 
 TILE = 64
 PIXEL_SIZE_M = 1000.0
-LAYERS = ("fire", "wind_u", "wind_v", "t2m", "rh", "elevation", "slope", "ndvi")
+LAYERS = ("fire", "wind_u", "wind_v", "t2m", "rh", "elevation", "slope", "ndvi", "precip", "t2m_min")
 SPLITS = ("train", "eval", "test")
-CACHE_VERSION = 2  # bump when convert_sample changes, so old caches are rebuilt
+CACHE_VERSION = 3  # bump when convert_sample changes, so old caches are rebuilt
 
 # physically plausible range of each raw variable; anything outside becomes NaN (= "not observed")
 VALID_RANGE = {
@@ -37,6 +39,8 @@ VALID_RANGE = {
     "vs": (0.0, 60.0),  # m/s
     "th": (0.0, 360.0),  # deg
     "tmmx": (213.15, 333.15),  # K (-60 .. +60 degC)
+    "tmmn": (213.15, 333.15),  # K
+    "pr": (0.0, 500.0),  # mm / day
     "sph": (0.0, 0.05),  # kg/kg
     "NDVI": (-10000.0, 10000.0),  # NDVI * 1e4
 }
@@ -76,6 +80,8 @@ def convert_sample(raw: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], n
         "elevation": elevation,
         "slope": slope,
         "ndvi": np.clip(ndvi, -1, 1),
+        "precip": get("pr"),
+        "t2m_min": get("tmmn") - 273.15,
     }
     target = get("FireMask")
     target = np.where(target < 0, -1.0, (target > 0).astype(np.float32)).astype(np.float32)

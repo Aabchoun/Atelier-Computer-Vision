@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from firespread.agents.fire.agent import swir_fire_test  # noqa: E402
 from firespread.common.config import load_config, resolve_path  # noqa: E402
 from firespread.common.nn import load_checkpoint, predict_proba  # noqa: E402
-from firespread.io.sen2fire import PIPELINE_BANDS  # noqa: E402
+from firespread.io.sen2fire import cache_files  # noqa: E402
 
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 MIN_PIXELS = (1, 3, 10, 30, 100, 300, 1000, 2000, 3000, 5000)
@@ -51,7 +51,7 @@ def scores(pred: np.ndarray, truth: np.ndarray) -> dict[str, float]:
 
 def collect(x, y, model, meta, factor: int, label_fraction: float, cfg: dict) -> dict[str, np.ndarray]:
     """Per-cell pixel counts above each threshold (U-Net), SWIR-test counts, label cells, pixel F1 counts."""
-    b = {name: i for i, name in enumerate(PIPELINE_BANDS)}
+    b = {name: i for i, name in enumerate(meta["inputs"])}
     unet, swir, label = [], [], []
     pix = np.zeros(3, np.int64)  # tp, fp, fn at t = 0.5, pixel level
     for i in range(len(x)):
@@ -86,7 +86,8 @@ def main() -> None:
     data = {}
     for split in ("eval", "test"):
         print(f"== {split}: running the fire U-Net and the SWIR test")
-        data[split] = collect(np.load(cache / f"{split}_x.npy", mmap_mode="r"), np.load(cache / f"{split}_y.npy", mmap_mode="r"),
+        x_path, y_path = cache_files(cache, split, meta["inputs"])
+        data[split] = collect(np.load(x_path, mmap_mode="r"), np.load(y_path, mmap_mode="r"),
                               model, meta, factor, args.label_fraction, cfg)
 
     ev = data["eval"]

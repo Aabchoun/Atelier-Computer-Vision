@@ -54,12 +54,54 @@ def masked_focal_dice_loss(logits, target, ignore_value: float = -1.0, alpha: fl
     return focal + dice_weight * dice
 
 
+def cell_mil_loss(logits, target, cell: int = 50, alpha: float = 0.25, gamma: float = 2.0):
+    """Loss at the resolution of the LABEL, not of the image (multiple-instance learning).
+
+    Sen2Fire labels are 1 km MODIS cells drawn over 10 m pixels: inside a labelled cell we do not know
+    which pixels burn. So the image is cut into cells of `cell` x `cell` pixels and only this is asked:
+    a labelled cell must contain at least one fire pixel (max over the cell -> 1), an unlabelled cell
+    none (max -> 0). The model is free to draw thin flame lines instead of copying the 1 km blocks.
+    Cells partly labelled (block edges, 0 < fraction < 0.5) are ignored.
+    """
+    torch = _torch()
+    F = torch.nn.functional
+    valid_px = (target >= 0).float()
+    frac = F.avg_pool2d(target.clamp(min=0) * valid_px, cell, cell) / F.avg_pool2d(valid_px, cell, cell).clamp(min=1e-6)
+    pooled = F.max_pool2d(logits, cell, cell)  # max logit = logit of the most fire-like pixel
+    pos, neg = frac >= 0.5, frac <= 0.0
+    keep = pos | neg
+    if not bool(keep.any()):
+        return logits.sum() * 0.0
+    x, t = pooled[keep], pos[keep].float()
+    bce = F.binary_cross_entropy_with_logits(x, t, reduction="none")
+    p = torch.sigmoid(x)
+    p_t = p * t + (1 - p) * (1 - t)
+    alpha_t = alpha * t + (1 - alpha) * (1 - t)
+    return (alpha_t * (1 - p_t) ** gamma * bce).mean() * 10.0  # x10: same order of magnitude as focal + Dice
+
+
+def make_ensemble(models: list):
+    """Several U-Nets as one model: the mean of their logits (same interface as a single U-Net)."""
+    torch = _torch()
+
+    class Ensemble(torch.nn.Module):
+        def __init__(self, members):
+            super().__init__()
+            self.members = torch.nn.ModuleList(members)
+
+        def forward(self, x):
+            return torch.stack([m(x) for m in self.members]).mean(dim=0)
+
+    return Ensemble(models)
+
+
 def save_checkpoint(model, path: str | Path, *, inputs: list[str], encoder: str, mean=None, std=None, metrics: dict | None = None) -> None:
     torch = _torch()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "state_dict": model.state_dict(),
+            "members": len(model.members) if hasattr(model, "members") else 0,  # > 0: ensemble of U-Nets
             "encoder": encoder,
             "inputs": list(inputs),
             "mean": None if mean is None else [float(m) for m in mean],
@@ -73,7 +115,11 @@ def save_checkpoint(model, path: str | Path, *, inputs: list[str], encoder: str,
 def load_checkpoint(path: str | Path, device: str = "cpu") -> tuple[Any, dict[str, Any]]:
     torch = _torch()
     ckpt = torch.load(path, map_location=device, weights_only=True)
-    model = build_unet(len(ckpt["inputs"]), encoder=ckpt["encoder"])
+    n = int(ckpt.get("members") or 0)
+    if n:
+        model = make_ensemble([build_unet(len(ckpt["inputs"]), encoder=ckpt["encoder"]) for _ in range(n)])
+    else:
+        model = build_unet(len(ckpt["inputs"]), encoder=ckpt["encoder"])
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
     return model, {k: v for k, v in ckpt.items() if k != "state_dict"}
@@ -109,9 +155,15 @@ def predict_proba(model, x: np.ndarray, mean=None, std=None, device: str | None 
     total = np.zeros((h, w), np.float32)
     count = np.zeros((h, w), np.float32)
     step = tile - overlap
+
+    def ramp(n: int) -> np.ndarray:  # weight rising over `overlap` pixels at both ends: no visible tile seams
+        i = np.arange(n, dtype=np.float32)
+        return np.clip(np.minimum(i + 1, n - i) / max(overlap, 1), 1e-3, 1.0)
+
     for top in sorted({*range(0, max(h - tile, 0) + 1, step), max(h - tile, 0)}):
         for left in sorted({*range(0, max(w - tile, 0) + 1, step), max(w - tile, 0)}):
             window = x[:, top : top + tile, left : left + tile]
-            total[top : top + window.shape[1], left : left + window.shape[2]] += run(window)
-            count[top : top + window.shape[1], left : left + window.shape[2]] += 1
-    return total / np.maximum(count, 1)
+            weight = np.outer(ramp(window.shape[1]), ramp(window.shape[2]))
+            total[top : top + window.shape[1], left : left + window.shape[2]] += run(window) * weight
+            count[top : top + window.shape[1], left : left + window.shape[2]] += weight
+    return total / np.maximum(count, 1e-6)

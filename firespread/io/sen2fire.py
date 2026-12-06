@@ -19,6 +19,13 @@ import numpy as np
 
 S2_ORDER = ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B9", "B11", "B12")
 PIPELINE_BANDS = ("B2", "B3", "B4", "B8", "B8A", "B11", "B12")
+BAND_SETS = {"pipeline": PIPELINE_BANDS, "all": S2_ORDER}  # train_fire.py --bands
+
+
+def cache_files(cache_dir: str | Path, split: str, bands=PIPELINE_BANDS) -> tuple[Path, Path]:
+    """Cached arrays of a split for a band set: <split>_x.npy (7 pipeline bands) or <split>_x_12b.npy, <split>_y.npy."""
+    tag = "" if tuple(bands) == PIPELINE_BANDS else f"_{len(bands)}b"
+    return Path(cache_dir) / f"{split}_x{tag}.npy", Path(cache_dir) / f"{split}_y.npy"
 SPLIT_SCENES = {"train": ("scene1", "scene2"), "eval": ("scene3",), "test": ("scene4",)}
 
 

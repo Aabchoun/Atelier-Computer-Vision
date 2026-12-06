@@ -41,6 +41,8 @@ def main() -> None:
     parser.add_argument("--wind-from", type=float, default=None, help="deg, direction the wind comes from (0 = north)")
     parser.add_argument("--t2m", type=float, default=None, help="daily max temperature, degC")
     parser.add_argument("--rh", type=float, default=None, help="daily min relative humidity, %%")
+    parser.add_argument("--precip", type=float, default=float("nan"), help="daily rain, mm (manual weather, optional)")
+    parser.add_argument("--t2m-min", type=float, default=float("nan"), help="daily min temperature, degC (manual weather, optional)")
     parser.add_argument("--offline", action="store_true", help="no Open-Meteo requests")
     parser.add_argument("--fire-model", default="models/fire_unet.pt")
     parser.add_argument("--spread-model", default="models/spread_unet.pt")
@@ -53,7 +55,7 @@ def main() -> None:
     if args.resolution:
         image.resolution = args.resolution
     manual = [args.wind_speed, args.wind_from, args.t2m, args.rh]
-    weather = ip.Weather(*manual) if all(v is not None for v in manual) else None
+    weather = ip.Weather(*manual, precip=args.precip, t2m_min=args.t2m_min) if all(v is not None for v in manual) else None
     cfg = load_config()["agents"]["fire"]
 
     print(f"Image {image.name}: {image.shape[0]} x {image.shape[1]} px at {image.resolution:.1f} m, bands {sorted(image.bands)}, "

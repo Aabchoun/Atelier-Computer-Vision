@@ -22,7 +22,7 @@ from firespread.common.config import load_config, resolve_path  # noqa: E402
 from firespread.common.metrics import segmentation_metrics  # noqa: E402
 from firespread.common.nn import load_checkpoint, predict_proba  # noqa: E402
 from firespread.io.ndws import LAYERS, load_split  # noqa: E402
-from firespread.io.sen2fire import PIPELINE_BANDS  # noqa: E402
+from firespread.io.sen2fire import cache_files  # noqa: E402
 
 
 def stretch(rgb: np.ndarray) -> np.ndarray:
@@ -49,13 +49,12 @@ def fire_figure(args) -> Path:
     from matplotlib.figure import Figure
 
     cache = resolve_path(args.data or "data/raw/sen2fire") / "cache"
-    x = np.load(cache / "test_x.npy", mmap_mode="r")
-    y = np.load(cache / "test_y.npy", mmap_mode="r")
     model, meta = load_checkpoint(resolve_path(args.model or "models/fire_unet.pt"))
-    if list(meta["inputs"]) != list(PIPELINE_BANDS):
-        raise ValueError(f"checkpoint inputs {meta['inputs']} differ from {PIPELINE_BANDS}")
+    x_path, y_path = cache_files(cache, "test", meta["inputs"])  # written by train_fire.py for this band set
+    x = np.load(x_path, mmap_mode="r")
+    y = np.load(y_path, mmap_mode="r")
     cfg = load_config()["agents"]["fire"]
-    band = {name: i for i, name in enumerate(PIPELINE_BANDS)}
+    band = {name: i for i, name in enumerate(meta["inputs"])}
 
     rows = pick(np.array([y[i].mean() for i in range(len(y))]), args.n)
     titles = ["True colour (B4 B3 B2)", "Infrared (B12 B8A B4)", "Label (MODIS)", "Baseline: SWIR test", "Fire U-Net probability"]
