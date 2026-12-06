@@ -408,6 +408,11 @@ class Result:
             mask = np.nan_to_num(prob) >= self.threshold
             out[f"day +{d}: cells on fire (km²)"] = round(float(mask.sum() * km2), 1)
             out[f"day +{d}: new cells (km²)"] = round(float((mask & ~(self.fire_cells >= 0.5)).sum() * km2), 1)
+            if np.isfinite(prob).any():
+                burning = np.nan_to_num(self.fire_cells) >= 0.5
+                out[f"day +{d}: probability max / mean on today's fire cells"] = (
+                    f"{np.nanmax(prob):.2f} / {np.nanmean(prob[burning]):.2f}" if burning.any() else f"{np.nanmax(prob):.2f} / -")
+                out[f"day +{d}: threshold used"] = self.threshold
         if self.simulation is not None:
             out[f"simulation day +{len(self.spread)}: cells burning with P >= 0.5 (km²)"] = round(float((np.nan_to_num(self.simulation) >= 0.5).sum() * km2), 1)
         return out

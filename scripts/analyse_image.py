@@ -16,6 +16,7 @@ Uses models/fire_unet.pt and models/spread_unet.pt when they exist, else the bas
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -35,7 +36,8 @@ def main() -> None:
     parser.add_argument("--resolution", type=float, default=None, help="pixel size in m (default: from the GeoTIFF)")
     parser.add_argument("--days", type=int, default=1, help="forecast horizon in days")
     parser.add_argument("--threshold", type=float, default=0.5, help="fire U-Net probability that makes a pixel fire (eval_fire_1km.py)")
-    parser.add_argument("--spread-threshold", type=float, default=0.5, help="forecast probability that makes a cell burning tomorrow")
+    parser.add_argument("--spread-threshold", type=float, default=None,
+                        help="forecast probability that makes a cell burning tomorrow (default: best_val_threshold of <spread-model>.json, else 0.5)")
     parser.add_argument("--min-fire-pixels", type=int, default=3, help="fire pixels needed to call a 1 km cell burning")
     parser.add_argument("--wind-speed", type=float, default=None, help="m/s (manual weather: give all four)")
     parser.add_argument("--wind-from", type=float, default=None, help="deg, direction the wind comes from (0 = north)")
@@ -57,12 +59,16 @@ def main() -> None:
     manual = [args.wind_speed, args.wind_from, args.t2m, args.rh]
     weather = ip.Weather(*manual, precip=args.precip, t2m_min=args.t2m_min) if all(v is not None for v in manual) else None
     cfg = load_config()["agents"]["fire"]
+    spread_threshold = args.spread_threshold
+    if spread_threshold is None:  # the threshold chosen on the validation split when the spread model was trained
+        report = resolve_path(args.spread_model).with_suffix(".json")
+        spread_threshold = float(json.loads(report.read_text()).get("best_val_threshold", 0.5)) if report.exists() else 0.5
 
     print(f"Image {image.name}: {image.shape[0]} x {image.shape[1]} px at {image.resolution:.1f} m, bands {sorted(image.bands)}, "
           f"date {image.date}, centre {image.center_lonlat()}")
     result = ip.analyse(image, resolve_path(args.fire_model), resolve_path(args.spread_model), weather=weather,
                         sim_config=load_config()["agents"]["simulation"],
-                        threshold=args.threshold, spread_threshold=args.spread_threshold, min_fire_pixels=args.min_fire_pixels, days=args.days, online=not args.offline,
+                        threshold=args.threshold, spread_threshold=spread_threshold, min_fire_pixels=args.min_fire_pixels, days=args.days, online=not args.offline,
                         swir2_min=cfg["swir2_min"], ratio=cfg["ratio_min"])
     for key, value in result.summary().items():
         print(f"  {key}: {value}")
