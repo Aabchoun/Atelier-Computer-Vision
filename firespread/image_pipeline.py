@@ -269,7 +269,7 @@ def fill_nearest(a: np.ndarray, known: np.ndarray) -> np.ndarray:
     out = np.where(known, a, np.nan).astype(np.float32)
     have = known & np.isfinite(out)
     if not have.any():
-        return np.nan_to_num(out)
+        return out  # nothing to fill from (e.g. no elevation): the model replaces NaN by its training mean
     for _ in range(sum(out.shape)):
         if have.all():
             break
@@ -300,11 +300,22 @@ class Weather:
         return -self.wind_speed * np.sin(d), -self.wind_speed * np.cos(d)  # vector towards (east, north)
 
 
-def _get_json(url: str, params: dict[str, Any]) -> dict:
+def _get_json(url: str, params: dict[str, Any], retries: int = 3) -> dict:
+    """GET a JSON API; on HTTP 429 (Open-Meteo per-minute limit) waits 15, 30, 60 s and tries again."""
+    import time
+    import urllib.error
+
     query = urllib.parse.urlencode(params, safe=",")
     request = urllib.request.Request(f"{url}?{query}", headers={"User-Agent": "firespread-demo"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
-        return json.loads(response.read().decode("utf-8"))
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == retries:
+                raise
+            time.sleep(15 * 2**attempt)
+    raise RuntimeError("unreachable")
 
 
 def fetch_weather(lon: float, lat: float, day: date) -> Weather:
@@ -408,6 +419,7 @@ def simulate_spread(layers: dict[str, np.ndarray], days: int, threshold: float =
 def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model: str | Path | None = None,
             weather: Weather | None = None, elevation: np.ndarray | None = None, fire_prob: np.ndarray | None = None,
             fire_method: str = "given", threshold: float = 0.5, days: int = 1, online: bool = True,
+            spread_threshold: float = 0.5,
             swir2_min: float = 0.25, ratio: float = 1.4, simulate: bool = True, sim_config: dict[str, Any] | None = None,
             min_fire_pixels: int = 3) -> Result:
     notes = list(image.notes)
@@ -474,15 +486,16 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
             prob = predict_proba(model, np.stack([current[n] for n in meta["inputs"]]), meta.get("mean"), meta.get("std"))
             prob = np.where(valid, prob, np.nan).astype(np.float32)
             spread.append(prob)
-            current["fire"] = (np.nan_to_num(prob) >= threshold).astype(np.float32)
+            current["fire"] = (np.nan_to_num(prob) >= spread_threshold).astype(np.float32)
         spread_method = "spread U-Net"
     else:
         spread = [fire] * days
         spread_method = "persistence (no spread model)"
-    simulation = simulate_spread(layers, days, threshold, sim_config) if simulate else None
+    simulation = simulate_spread(layers, days, 0.5, sim_config) if simulate else None  # fire cells are 0 / 1
     if simulation is not None:
         simulation = np.where(valid, simulation, np.nan).astype(np.float32)
-    return Result(fire_prob, fire_method, factor, layers, spread, spread_method, weather, threshold, notes, simulation)
+    # `threshold` is for fire pixels (fire U-Net); the forecast maps are read with `spread_threshold`
+    return Result(fire_prob, fire_method, factor, layers, spread, spread_method, weather, spread_threshold, notes, simulation)
 
 
 # ---------------------------------------------------------------------------------------------
