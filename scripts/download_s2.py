@@ -67,15 +67,20 @@ def asset_of(item: dict, band: str) -> dict:
 
 
 def read_window(asset: dict, bbox: list[float], offset_applied: bool):
-    """-> (reflectance float32 array, transform, crs) of the bbox window of one band COG."""
+    """-> (reflectance float32 array, transform, crs) of the bbox window of one band COG, or None if outside it."""
     import rasterio
     from rasterio.warp import transform_bounds
-    from rasterio.windows import from_bounds
+    from rasterio.windows import Window, from_bounds
 
     with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", AWS_NO_SIGN_REQUEST="YES"), rasterio.open(asset["href"]) as src:
         left, bottom, right, top = transform_bounds("EPSG:4326", src.crs, *bbox)
         window = from_bounds(left, bottom, right, top, src.transform).round_offsets().round_lengths()
-        window = window.intersection(rasterio.windows.Window(0, 0, src.width, src.height))
+        try:
+            window = window.intersection(Window(0, 0, src.width, src.height))
+        except Exception:  # noqa: BLE001 - rasterio raises WindowError when the box misses this tile
+            return None
+        if window.width < 1 or window.height < 1:
+            return None
         dn = src.read(1, window=window).astype(np.float32)
         transform, crs = src.window_transform(window), src.crs
         nodata = src.nodata
@@ -86,6 +91,38 @@ def read_window(asset: dict, bbox: list[float], offset_applied: bool):
     reflectance = dn * scale + offset
     reflectance[dn == (nodata if nodata is not None else 0)] = np.nan
     return reflectance, transform, crs
+
+
+def read_mosaic(items: list[dict], band: str, bbox: list[float]):
+    """The bbox of one band from all tiles of one satellite pass, stitched on the grid of the first tile.
+
+    A box near a tile border is covered by two or more 110 km tiles (they overlap): each tile fills the
+    pixels the previous ones left empty."""
+    import math
+
+    from rasterio.transform import from_origin
+    from rasterio.warp import Resampling, reproject, transform_bounds
+
+    dst = transform = crs = None
+    for item in items:
+        part = read_window(asset_of(item, band), bbox, item["properties"].get("earthsearch:boa_offset_applied", False))
+        if part is None:
+            continue
+        array, src_transform, src_crs = part
+        if dst is None:  # target grid: the box in the first tile's CRS, at the band's resolution
+            res = abs(src_transform.a)
+            left, bottom, right, top = transform_bounds("EPSG:4326", src_crs, *bbox)
+            left, top = math.floor(left / res) * res, math.ceil(top / res) * res
+            width, height = math.ceil((right - left) / res), math.ceil((top - bottom) / res)
+            transform, crs = from_origin(left, top, res, res), src_crs
+            dst = np.full((height, width), np.nan, np.float32)
+        tile = np.full(dst.shape, np.nan, np.float32)
+        reproject(array, tile, src_transform=src_transform, src_crs=src_crs, dst_transform=transform, dst_crs=crs,
+                  src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.nearest)
+        dst = np.where(np.isnan(dst), tile, dst)
+    if dst is None:
+        raise ValueError(f"no tile of this pass covers the box for {band}")
+    return dst, transform, crs
 
 
 def write_band(path: Path, array: np.ndarray, transform, crs, band: str) -> None:
@@ -105,7 +142,7 @@ def main() -> None:
     parser.add_argument("--days", type=int, default=0, help="also search this many days before and after --date")
     parser.add_argument("--max-cloud", type=float, default=60.0, help="maximum cloud cover of the tile, %%")
     parser.add_argument("--list", action="store_true", help="only list the images found")
-    parser.add_argument("--item", default=None, help="download this item id (from --list) instead of the clearest one")
+    parser.add_argument("--item", default=None, help="use the pass of this item id (from --list) instead of the clearest one")
     parser.add_argument("--name", default=None, help="output folder name (default: <date>)")
     parser.add_argument("--out", default="data/images")
     args = parser.parse_args()
@@ -128,17 +165,24 @@ def main() -> None:
         same_day = [it for it in items if it["properties"]["datetime"][:10] == args.date.isoformat()] or items
         item = min(same_day, key=lambda it: it["properties"].get("eo:cloud_cover", 100))
     day = item["properties"]["datetime"][:10]
-    print(f"Image {item['id']}  ({day}, tile cloud cover {item['properties'].get('eo:cloud_cover', float('nan')):.1f} %)")
+    platform = item["properties"].get("platform", item["id"][:3])
+    same_pass = [item] + [it for it in items if it is not item and it["properties"]["datetime"][:10] == day
+                          and it["properties"].get("platform", it["id"][:3]) == platform]
+    print(f"Image {day} ({platform}): tiles {', '.join(it['id'] for it in same_pass)}")
 
     out = resolve_path(args.out) / (args.name or day)
     out.mkdir(parents=True, exist_ok=True)
     for band in ASSETS:
-        array, transform, crs = read_window(asset_of(item, band), args.bbox, item["properties"].get("earthsearch:boa_offset_applied", False))
+        array, transform, crs = read_mosaic(same_pass, band, args.bbox)
         path = out / f"{day}_Sentinel-2_L2A_{band}.tif"
         write_band(path, array, transform, crs, band)
         print(f"  {band:4s} {array.shape[1]} x {array.shape[0]} px  -> {path.name}")
-    (out / "item.json").write_text(json.dumps({"id": item["id"], "datetime": item["properties"]["datetime"],
-                                               "cloud_cover": item["properties"].get("eo:cloud_cover"), "bbox": args.bbox}, indent=2))
+    coverage = float(np.isfinite(array).mean())
+    print(f"Coverage: {coverage:.0%} of the box has data", end="")
+    print(" -- part of the box is outside the satellite swath: move the box (or try --list for another orbit)" if coverage < 0.9 else "")
+    (out / "item.json").write_text(json.dumps({"ids": [it["id"] for it in same_pass], "datetime": item["properties"]["datetime"],
+                                               "cloud_cover": [it["properties"].get("eo:cloud_cover") for it in same_pass],
+                                               "bbox": args.bbox, "coverage": round(coverage, 3)}, indent=2))
     print(f"Saved {out}\nNext: python scripts/analyse_image.py {args.out}/{out.name}/*.tif")
 
 

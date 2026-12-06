@@ -131,6 +131,10 @@ def read_image(sources: list) -> SatImage:
     image = _read_npz(*files[0]) if len(files) == 1 and files[0][0].lower().endswith(".npz") else _read_tiffs(files)
     if len(items) == 1:  # name the result after the uploaded file (zip / npz / tif), without the band part
         image.name = re.sub(r"[^\w.-]+", "_", Path(items[0][0]).stem).strip("_")
+    else:  # one file per band: name it after their common folder (e.g. data/images/portugal -> portugal)
+        parents = {Path(s).resolve().parent.name for s in sources if isinstance(s, (str, Path))}
+        if len(parents) == 1 and parents != {""}:
+            image.name = parents.pop()
     return image
 
 
@@ -257,6 +261,27 @@ def block_reduce(a: np.ndarray, factor: int, how: str = "mean") -> np.ndarray:
         return (np.nanmax if how == "max" else np.nanmean)(blocks, axis=(1, 3)).astype(np.float32)
 
 
+def fill_nearest(a: np.ndarray, known: np.ndarray) -> np.ndarray:
+    """Fill the cells where `known` is False with the mean of their nearest known neighbours (grows ring by ring).
+
+    Used for the cells outside the satellite swath: the U-Net then sees a smooth continuation of the image
+    instead of an artificial edge (an edge of channel means looks like nothing in the training data)."""
+    out = np.where(known, a, np.nan).astype(np.float32)
+    have = known & np.isfinite(out)
+    if not have.any():
+        return np.nan_to_num(out)
+    for _ in range(sum(out.shape)):
+        if have.all():
+            break
+        padded, mask = np.pad(np.where(have, out, 0.0), 1), np.pad(have, 1).astype(np.float32)
+        total = sum(np.roll(np.roll(padded, dr, 0), dc, 1)[1:-1, 1:-1] for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+        count = sum(np.roll(np.roll(mask, dr, 0), dc, 1)[1:-1, 1:-1] for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+        grow = ~have & (count > 0)
+        out[grow] = total[grow] / count[grow]
+        have = have | grow
+    return out
+
+
 def upsample(a: np.ndarray, factor: int, shape: tuple[int, int]) -> np.ndarray:
     return np.kron(a, np.ones((factor, factor), np.float32))[: shape[0], : shape[1]]
 
@@ -346,8 +371,10 @@ class Result:
 
     def summary(self) -> dict[str, Any]:
         km2 = (CELL_M / 1000) ** 2
-        today = int(np.nansum(self.fire_cells >= 0.5))
+        today = int(np.sum(np.nan_to_num(self.fire_cells) >= 0.5))
+        valid = self.layers.get("valid")
         out = {
+            "cells inside the image (1 km²)": int(valid.sum()) if valid is not None else int(np.isfinite(self.fire_cells).sum()),
             "fire detection": self.fire_method,
             "spread forecast": self.spread_method,
             "burning cells today (1 km²)": today,
@@ -355,11 +382,11 @@ class Result:
                        f"Tmax {self.weather.t2m:.1f} °C, RHmin {self.weather.rh:.0f} %",
         }
         for d, prob in enumerate(self.spread, start=1):
-            mask = prob >= self.threshold
+            mask = np.nan_to_num(prob) >= self.threshold
             out[f"day +{d}: cells on fire (km²)"] = round(float(mask.sum() * km2), 1)
             out[f"day +{d}: new cells (km²)"] = round(float((mask & ~(self.fire_cells >= 0.5)).sum() * km2), 1)
         if self.simulation is not None:
-            out[f"simulation day +{len(self.spread)}: cells burning with P >= 0.5 (km²)"] = round(float((self.simulation >= 0.5).sum() * km2), 1)
+            out[f"simulation day +{len(self.spread)}: cells burning with P >= 0.5 (km²)"] = round(float((np.nan_to_num(self.simulation) >= 0.5).sum() * km2), 1)
         return out
 
 
@@ -388,14 +415,19 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
         fire_prob, fire_method = detect_fire(image, fire_model, swir2_min, ratio)
 
     factor = cell_factor(image.resolution)
+    # a cell is analysed only if at least half of it is inside the image (swath edges, no-data borders)
+    valid = block_reduce(np.isfinite(fire_prob).astype(np.float32), factor, "mean") >= 0.5
     fire_px = np.where(np.isnan(fire_prob), np.nan, (fire_prob >= threshold).astype(np.float32))
     n_fire = block_reduce(fire_px, factor, "mean") * factor**2  # fire pixels per cell (valid pixels only)
-    fire = np.where(np.isnan(n_fire), np.nan, (n_fire >= min(min_fire_pixels, factor**2) - 1e-3).astype(np.float32))
+    with np.errstate(invalid="ignore"):
+        fire = np.where(valid, (np.nan_to_num(n_fire) >= min(min_fire_pixels, factor**2) - 1e-3), np.nan).astype(np.float32)
     with np.errstate(divide="ignore", invalid="ignore"):
         nir, red = image.band("B8"), image.band("B4")
         ndvi = np.clip((nir - red) / (nir + red), -1, 1)
-    ndvi = block_reduce(ndvi, factor, "mean")
+    ndvi = np.where(valid, block_reduce(ndvi, factor, "mean"), np.nan).astype(np.float32)
     shape = fire.shape
+    if not valid.all():
+        notes.append(f"{(~valid).sum()} of {valid.size} cells are outside the image (no data): not forecast.")
     if min(shape) < 8:
         notes.append(f"the image covers only {shape[0]} x {shape[1]} km: the spread model was trained on 64 x 64 km tiles.")
 
@@ -428,6 +460,7 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
         "elevation": elevation.astype(np.float32),
         "slope": slope.astype(np.float32),
         "ndvi": ndvi,
+        "valid": valid.astype(np.float32),
     }
 
     spread: list[np.ndarray] = []
@@ -435,17 +468,20 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
         from firespread.common.nn import load_checkpoint, predict_proba
 
         model, meta = load_checkpoint(spread_model)
-        current = dict(layers)
+        current = {name: fill_nearest(a, valid) if name in ("ndvi", "elevation", "slope") else a for name, a in layers.items()}
         current["fire"] = np.nan_to_num(fire)
         for _ in range(days):
             prob = predict_proba(model, np.stack([current[n] for n in meta["inputs"]]), meta.get("mean"), meta.get("std"))
+            prob = np.where(valid, prob, np.nan).astype(np.float32)
             spread.append(prob)
-            current["fire"] = (prob >= threshold).astype(np.float32)
+            current["fire"] = (np.nan_to_num(prob) >= threshold).astype(np.float32)
         spread_method = "spread U-Net"
     else:
-        spread = [np.nan_to_num(fire)] * days
+        spread = [fire] * days
         spread_method = "persistence (no spread model)"
     simulation = simulate_spread(layers, days, threshold, sim_config) if simulate else None
+    if simulation is not None:
+        simulation = np.where(valid, simulation, np.nan).astype(np.float32)
     return Result(fire_prob, fire_method, factor, layers, spread, spread_method, weather, threshold, notes, simulation)
 
 
@@ -489,9 +525,9 @@ def figure(image: SatImage, result: Result, day: int = 1):
 
     for ax, (title, prob) in zip(axes[4:], forecasts):
         big = upsample(prob, result.factor, shape)
-        new = (big >= result.threshold) & (today < 0.5)
+        new = (np.nan_to_num(big) >= result.threshold) & (today < 0.5)
         ax.imshow(rgb)
-        ax.imshow(np.ma.masked_where(big < 0.05, big), cmap="autumn_r", vmin=0, vmax=1, alpha=0.55)
+        ax.imshow(np.ma.masked_where(~(np.nan_to_num(big) >= 0.05), big), cmap="autumn_r", vmin=0, vmax=1, alpha=0.55)
         if today.max() > 0:
             ax.contour(today, levels=[0.5], colors="red", linewidths=1.2)
         if new.any():

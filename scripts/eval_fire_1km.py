@@ -30,8 +30,8 @@ from firespread.common.config import load_config, resolve_path  # noqa: E402
 from firespread.common.nn import load_checkpoint, predict_proba  # noqa: E402
 from firespread.io.sen2fire import PIPELINE_BANDS  # noqa: E402
 
-THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
-MIN_PIXELS = (1, 3, 10, 30, 100, 300, 1000)
+THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+MIN_PIXELS = (1, 3, 10, 30, 100, 300, 1000, 2000, 3000, 5000)
 
 
 def cell_counts(a: np.ndarray, factor: int) -> np.ndarray:
