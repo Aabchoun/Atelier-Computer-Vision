@@ -9,7 +9,8 @@ variable exists there), one float16 array (days, layers, H, W) per fire, cached 
 
 Differences with NDWS that matter for the pipeline:
   * 375 m instead of 1 km, VIIRS active fire instead of MODIS;
-  * the NEXT-DAY weather forecast (GFS) is a layer (fc_*): the weather change that stops a fire is visible;
+  * the NEXT-DAY weather forecast (GFS: wind speed, temperature, humidity) is a layer (fc_*): the weather
+    change that stops a fire is visible;
   * slope / aspect are recomputed from the elevation at 375 m, exactly as the image pipeline does.
 """
 
@@ -26,7 +27,7 @@ from firespread.agents.environment.agent import slope_aspect
 from firespread.io.ndws import relative_humidity_from_q
 
 PIXEL_SIZE_M = 375.0
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 # band order of the WildfireSpreadTS GeoTIFFs (paper, table 1 / repository dataloader)
 RAW_BANDS = (
@@ -41,20 +42,24 @@ B = {name: i for i, name in enumerate(RAW_BANDS)}
 
 LAYERS = (
     "fire", "wind_u", "wind_v", "t2m", "t2m_min", "rh", "precip", "erc", "pdsi",
-    "fc_wind_u", "fc_wind_v", "fc_t2m", "fc_rh", "fc_precip",
+    "fc_wind_speed", "fc_t2m", "fc_rh", "fc_precip",
     "elevation", "slope", "aspect_sin", "aspect_cos", "ndvi", "evi2", "m11", "i2", "i1", "landcover",
 )
 HISTORY = ("fire_prev1", "fire_prev2")  # fire of day t-1 and t-2, built at load time
 
 # vector layers (east, north): rotated / mirrored together with the image
-VECTOR_PAIRS = (("wind_u", "wind_v"), ("fc_wind_u", "fc_wind_v"), ("aspect_sin", "aspect_cos"))
+VECTOR_PAIRS = (("wind_u", "wind_v"), ("aspect_sin", "aspect_cos"))
 
 # inputs the image pipeline can also give anywhere in the world (Open-Meteo + Sentinel-2):
 # no US-only products (ERC, PDSI), no absolute elevation (the v2 NDWS model learned US terrain),
-# no daily minimum temperature
+# no daily minimum temperature.
+# Forecast bands checked with prepare_wsts.py --inspect: the forecast wind DIRECTION only spans -90..+90 deg
+# (an angle that cannot tell east from west wind): only the forecast wind SPEED is used. The forecast
+# precipitation ("total_precipitation_surface_sum", median 20 on dry days) is a sum over forecast steps,
+# not mm/day: left out of the pipeline set (Open-Meteo gives mm/day), kept in "all".
 INPUT_SETS = {
     "pipeline": ["fire", "wind_u", "wind_v", "t2m", "rh", "precip",
-                 "fc_wind_u", "fc_wind_v", "fc_t2m", "fc_rh", "fc_precip",
+                 "fc_wind_speed", "fc_t2m", "fc_rh",
                  "slope", "aspect_sin", "aspect_cos", "ndvi"],
 }
 INPUT_SETS["history"] = INPUT_SETS["pipeline"] + list(HISTORY)
@@ -85,15 +90,13 @@ def _unit_ratio(a: np.ndarray) -> np.ndarray:
     return a / 1e4 if np.nanmedian(np.abs(a)) > 1.5 else a  # MODIS/VIIRS vegetation indices stored x 1e4
 
 
-def convert_day(raw: np.ndarray, fc_direction_from: bool = True) -> np.ndarray:
+def convert_day(raw: np.ndarray) -> np.ndarray:
     """(23, H, W) raw bands -> (len(LAYERS), H, W) float32."""
     raw = raw.astype(np.float32)
     g = lambda name: raw[B[name]]  # noqa: E731
     af = np.nan_to_num(g("Active fire"))
     fire = (af > 0).astype(np.float32)
     wind_u, wind_v = _uv(g("Wind speed"), g("Wind direction"))
-    fc_dir = g("Forecast: Wind direction") if fc_direction_from else g("Forecast: Wind direction") + 180.0
-    fc_u, fc_v = _uv(g("Forecast: Wind speed"), fc_dir)
     elevation = g("Elevation")
     elev_filled = np.where(np.isfinite(elevation), elevation, np.nanmean(elevation) if np.isfinite(elevation).any() else 0.0)
     t2m, fc_t2m = _celsius(g("Maximum temperature")), _celsius(g("Forecast: Temperature"))
@@ -108,7 +111,7 @@ def convert_day(raw: np.ndarray, fc_direction_from: bool = True) -> np.ndarray:
         "precip": g("Total precipitation"),
         "erc": g("Energy release component"),
         "pdsi": g("Palmer drought severity index (PDSI)"),
-        "fc_wind_u": fc_u, "fc_wind_v": fc_v,
+        "fc_wind_speed": g("Forecast: Wind speed"),
         "fc_t2m": fc_t2m,
         "fc_rh": relative_humidity_from_q(g("Forecast: Specific humidity"), fc_t2m, elev_filled),
         "fc_precip": g("Forecast: Total precipitation"),

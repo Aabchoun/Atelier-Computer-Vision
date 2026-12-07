@@ -23,7 +23,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from firespread.common.config import resolve_path  # noqa: E402
-from firespread.io.wsts import B, CACHE_VERSION, LAYERS, RAW_BANDS, convert_day, list_fires  # noqa: E402
+from firespread.io.wsts import CACHE_VERSION, LAYERS, RAW_BANDS, convert_day, list_fires  # noqa: E402
 
 
 def read_tif(path: Path) -> tuple[np.ndarray, tuple]:
@@ -31,17 +31,6 @@ def read_tif(path: Path) -> tuple[np.ndarray, tuple]:
 
     with rasterio.open(path) as src:
         return src.read().astype(np.float32), src.descriptions
-
-
-def forecast_direction_from(fires, n: int = 30) -> tuple[bool, float]:
-    """Is the forecast wind direction a 'from' direction like GRIDMET? Compare it with the same day's direction."""
-    cosines = []
-    for _, _, days in fires[:: max(1, len(fires) // n)][:n]:
-        raw, _ = read_tif(days[len(days) // 2])
-        d = np.radians(raw[B["Wind direction"]] - raw[B["Forecast: Wind direction"]])
-        cosines.append(np.nanmean(np.cos(d)))
-    mean = float(np.nanmean(cosines))
-    return mean > 0, mean  # same convention: directions mostly agree (cos > 0)
 
 
 def inspect(fires) -> None:
@@ -54,10 +43,7 @@ def inspect(fires) -> None:
         lo, med, hi = np.nanpercentile(a, [1, 50, 99]) if np.isfinite(a).any() else (np.nan,) * 3
         exp = RAW_BANDS[i] if i < len(RAW_BANDS) else "?"
         print(f"{i:2d} {exp:38s} {str(descriptions[i]):38s} {lo:10.3f} {med:10.3f} {hi:10.3f} {np.mean(~np.isfinite(a)):6.1%}")
-    from_dir, c = forecast_direction_from(fires)
-    print(f"forecast vs same-day wind direction: mean cos = {c:.2f} -> forecast direction is a "
-          f"{'FROM' if from_dir else 'TO (will be turned by 180 deg)'} direction")
-    x = convert_day(raw, from_dir)
+    x = convert_day(raw)
     print("converted layers:")
     for name, a in zip(LAYERS, x):
         print(f"  {name:11s} min {np.nanmin(a):9.3f}  median {np.nanmedian(a):9.3f}  max {np.nanmax(a):9.3f}")
@@ -79,9 +65,7 @@ def main() -> None:
         return
 
     cache = root / "cache"
-    from_dir, c = forecast_direction_from(fires)
-    print(f"forecast wind direction: {'from' if from_dir else 'to'} (mean cos {c:.2f})")
-    index = {"version": CACHE_VERSION, "layers": list(LAYERS), "pixel_m": 375.0, "fc_direction_from": from_dir, "fires": {}}
+    index = {"version": CACHE_VERSION, "layers": list(LAYERS), "pixel_m": 375.0, "fires": {}}
     t0 = time.time()
     for i, (year, fire_id, days) in enumerate(fires, 1):
         out = cache / str(year) / f"{fire_id}.npy"
@@ -89,7 +73,7 @@ def main() -> None:
         if out.exists() and not args.overwrite:
             shape = np.load(out, mmap_mode="r").shape
         else:
-            arr = np.stack([convert_day(read_tif(p)[0], from_dir) for p in days]).astype(np.float16)
+            arr = np.stack([convert_day(read_tif(p)[0]) for p in days]).astype(np.float16)
             out.parent.mkdir(parents=True, exist_ok=True)
             np.save(out, arr)
             shape = arr.shape
