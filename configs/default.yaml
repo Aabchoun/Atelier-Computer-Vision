@@ -75,6 +75,17 @@ agents:
     confidence: 0.5
     params: {p_h: 0.58, a: 0.078, c1: 0.045, c2: 0.131}   # paper values; recalibrate at 375 m
 
+demo:                         # app/demo_app.py: one Sentinel-2 image in -> fire now + forecast figure out
+  models_dir: models          # every checkpoint here is offered; its role (fire / spread) comes from its inputs
+  images_dir: data/images     # folders written by scripts/download_s2.py are offered as ready-made inputs
+  cache_dir: outputs/cache    # elevation of uploaded images (Open-Meteo limits requests)
+  fire_model: fire_unet_v2    # default choices (file name without .pt); missing -> newest model of that kind
+  spread_model: spread_unet   # v1: the one that transfers best to Portugal (v2 learned US terrain)
+  fire_threshold: 0.5         # chosen on the Sen2Fire eval split by scripts/eval_fire_1km.py
+  min_fire_pixels: 3000       # idem: 10 m fire pixels that make a 1 km cell burning
+  spread_threshold: null      # null = the model's validation threshold (best_val_threshold in <model>.json)
+  forecast_days: 1
+
 coordinator:
   strict: false               # true = an agent error stops the run (useful while developing)
   fire_threshold: 0.5         # fused fire probability above which a cell is burning (shared with agents)

@@ -65,16 +65,8 @@ def main() -> None:
         spread_threshold = float(json.loads(report.read_text()).get("best_val_threshold", 0.5)) if report.exists() else 0.5
 
     # elevation is fetched once per image and kept next to it (Open-Meteo limits requests per minute / hour / day)
-    elevation = None
     elev_cache = Path(args.files[0]).resolve().parent / f"{image.name}_elevation_1km.npy"
-    if elev_cache.exists():
-        elevation = np.load(elev_cache)
-    elif not args.offline and image.georeferenced:
-        try:
-            elevation = ip.fetch_elevation(image, ip.cell_factor(image.resolution))
-            np.save(elev_cache, elevation)
-        except Exception as exc:  # noqa: BLE001 - analyse() notes the missing terrain
-            print(f"  elevation download failed ({exc}): run again later to retry")
+    elevation = ip.elevation_cached(image, elev_cache) if elev_cache.exists() or not args.offline else None
 
     print(f"Image {image.name}: {image.shape[0]} x {image.shape[1]} px at {image.resolution:.1f} m, bands {sorted(image.bands)}, "
           f"date {image.date}, centre {image.center_lonlat()}")

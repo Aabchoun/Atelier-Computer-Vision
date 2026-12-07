@@ -371,6 +371,24 @@ def fetch_elevation(image: SatImage, factor: int, max_points: int = 2500) -> np.
     return upsample(elevation, stride, (H, W))
 
 
+def elevation_cached(image: SatImage, cache_file: str | Path | None) -> np.ndarray | None:
+    """fetch_elevation, saved to `cache_file` (.npy) the first time: Open-Meteo limits requests per
+    minute, hour and day, so an image is asked for once. None if it cannot be had (offline, HTTP error)."""
+    if cache_file is not None and Path(cache_file).exists():
+        return np.load(cache_file)
+    if not image.georeferenced:
+        return None
+    try:
+        elevation = fetch_elevation(image, cell_factor(image.resolution))
+    except Exception as exc:  # noqa: BLE001 - terrain is optional: analyse() notes it
+        image.notes.append(f"elevation download failed ({exc}): run again later to retry.")
+        return None
+    if cache_file is not None:
+        Path(cache_file).parent.mkdir(parents=True, exist_ok=True)
+        np.save(cache_file, elevation)
+    return elevation
+
+
 # ---------------------------------------------------------------------------------------------
 # 4. the whole chain
 # ---------------------------------------------------------------------------------------------
