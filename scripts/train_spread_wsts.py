@@ -120,6 +120,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--max-samples", type=int, default=None, help="limit training samples (quick tests)")
     parser.add_argument("--val-samples", type=int, default=600, help="validation pairs scored each epoch (all at the end)")
+    parser.add_argument("--max-eval", type=int, default=None, help="limit the final validation / test pairs (quick tests)")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default="models/spread_wsts.pt")
@@ -184,10 +185,13 @@ def main() -> None:
         with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=use_amp):
             return torch.sigmoid(model(t).float())[0, 0, :h, :w].cpu().numpy()
 
-    def score(split_pairs) -> tuple[Hist, Hist]:
+    def score(split_pairs, name: str = "") -> tuple[Hist, Hist]:
         model.eval()
         unet, persistence = Hist(), Hist()
-        for file, t in split_pairs:
+        t0 = time.time()
+        for i, (file, t) in enumerate(split_pairs, 1):
+            if name and (i % 500 == 0 or i == len(split_pairs)):
+                print(f"    {name}: {i}/{len(split_pairs)} day pairs ({time.time() - t0:.0f} s)", flush=True)
             arr = array(file)
             x = sample_inputs(arr, t, rows)
             y = np.asarray(arr[t + 1, FIRE], np.float32)
@@ -225,11 +229,15 @@ def main() -> None:
     model.load_state_dict(torch.load(state_path, map_location=device, weights_only=True))
     state_path.unlink(missing_ok=True)
 
-    print("scoring the full validation and test years ...")
-    val_hist, _ = score(pairs["val"])
+    if args.max_eval:
+        for s_ in ("val", "test"):
+            if len(pairs[s_]) > args.max_eval:
+                pairs[s_] = [pairs[s_][i] for i in sorted(rng.choice(len(pairs[s_]), args.max_eval, replace=False))]
+    print(f"scoring the validation and test years ({len(pairs['val'])} + {len(pairs['test'])} day pairs, full images) ...", flush=True)
+    val_hist, _ = score(pairs["val"], "validation")
     thresholds = np.round(np.arange(0.05, 0.96, 0.05), 2)
     best_t = float(max(thresholds, key=lambda t: np.nan_to_num(val_hist.at(t)["f1"])))
-    test_hist, pers_hist = score(pairs["test"])
+    test_hist, pers_hist = score(pairs["test"], "test")
     results = {
         "persistence": pers_hist.report(0.5),
         "unet@0.5": test_hist.report(0.5),
