@@ -64,7 +64,7 @@ def test_read_geotiff_zip_and_analyse_offline():
     assert np.nansum(result.fire_cells) >= 1  # the hot spot is found
     assert len(result.spread) == 2
     assert result.simulation.shape == (4, 6) and result.simulation.max() > 0  # the CA spreads from the hot spot
-    assert "burning cells today (1 km²)" in result.summary()
+    assert result.summary()["grid"] == "1 km cells" and "burning area today (km²)" in result.summary()
     ip.figure(image, result)
 
 
@@ -75,3 +75,47 @@ def test_dn_scaled_to_reflectance_and_manual_weather_required():
     image.transform = None  # not georeferenced, no internet -> weather must be given
     with pytest.raises(ValueError, match="weather"):
         ip.analyse(image, online=False)
+
+
+def test_375m_grid_with_next_day_weather(tmp_path, monkeypatch):
+    """A WildfireSpreadTS-like model (375 m, fc_* and aspect inputs): cells follow its grid, each forecast day
+    gets that day's weather and the next day's."""
+    import json
+
+    from firespread.common import nn
+
+    inputs = ["fire", "wind_u", "wind_v", "fc_wind_speed", "fc_t2m", "fc_rh", "aspect_sin", "aspect_cos", "ndvi", "fire_prev1"]
+    model_path = tmp_path / "spread_wsts.pt"
+    model_path.write_bytes(b"stub")
+    model_path.with_suffix(".json").write_text(json.dumps({"dataset": "wildfire_spread_ts", "pixel_m": 375.0}))
+    seen = []
+    monkeypatch.setattr(nn, "load_checkpoint", lambda path: (object(), {"inputs": inputs}))
+
+    def fake_predict(model, x, mean=None, std=None):
+        seen.append(x)
+        return x[0]  # tomorrow = today
+
+    monkeypatch.setattr(nn, "predict_proba", fake_predict)
+
+    image = ip.read_image([("scene.zip", geotiff_zip(fake_bands(), resolution=10.0))])  # 2 x 3 km
+    today = ip.Weather(5, 270, 35, 15)
+    forecast = [ip.Weather(8, 0, 30, 20, t2m_mean=24, rh_mean=40), ip.Weather(2, 90, 28, 30)]
+    result = ip.analyse(image, spread_model=model_path, weather=today, forecast=forecast, online=False, days=2, min_fire_pixels=3000)
+    assert result.cell_m == 375 and result.factor == 38 and result.fire_cells.shape == (6, 8)
+    assert result.summary()["grid"] == "375 m cells" and len(result.forecast) == 2
+    day1, day2 = seen
+    assert day1.shape == (len(inputs), 6, 8)
+    assert np.allclose(day1[1], 5) and np.allclose(day1[3], 8) and np.allclose(day1[4], 24) and np.allclose(day1[5], 40)
+    assert np.allclose(day2[2], -8) and np.allclose(day2[3], 2)  # day 2: wind of day +1 (from north), forecast of day +2
+    assert np.allclose(day2[4], 28 - 6)  # no daily mean given: max - 6
+    assert np.array_equal(day2[9], day1[0])  # fire of the previous day
+
+
+def test_registry_usable_inputs():
+    from pathlib import Path
+
+    from firespread.common.registry import ModelInfo
+
+    assert ModelInfo(Path("a.pt"), "spread", ("fire", "fc_t2m", "aspect_sin"), cell_m=375.0).usable
+    bad = ModelInfo(Path("b.pt"), "spread", ("fire", "erc", "pdsi"), cell_m=375.0)
+    assert not bad.usable and bad.missing == ["erc", "pdsi"]

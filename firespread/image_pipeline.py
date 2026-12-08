@@ -5,16 +5,18 @@
 
 Steps (each one is an agent of the full system, run on the uploaded image only):
   1. fire       fire probability at the image resolution: trained fire U-Net, else the SWIR baseline
-  2. 1 km grid  the spread model was trained on 1 km cells (Next Day Wildfire Spread), so the image is
-                aggregated: fire = at least `min_fire_pixels` fire pixels in the cell (isolated pixels are
+  2. grid       the image is aggregated to the cells the spread model was trained on: 1 km (Next Day
+                Wildfire Spread) or 375 m (WildfireSpreadTS), read from the model's report <name>.json.
+                fire = at least `min_fire_pixels` fire pixels per km² of the cell (isolated pixels are
                 mostly false alarms: bright roofs, greenhouses), NDVI = mean of the cell
   3. weather    wind, daily max temperature and min humidity (the variables of the training data) for the
-                image date, from Open-Meteo (free, no key, needs internet), or given by hand
-     terrain    elevation of every 1 km cell from the Open-Meteo elevation API (Copernicus DEM), slope from it;
-                without it the model gets the training mean (flat terrain)
+                image date, from Open-Meteo (free, no key, needs internet), or given by hand; models trained
+                with the next-day forecast (fc_* inputs) also get the weather of the following day(s)
+     terrain    elevation of every cell from the Open-Meteo elevation API (Copernicus DEM), slope and aspect
+                from it; without it the model gets the training mean (flat terrain)
   4. spread     next-day fire probability: trained spread U-Net (several days = applied again on its own
                 forecast), else persistence ("tomorrow = today")
-  5. simulation physics-based forecast from the same 1 km layers: Alexandridis cellular automaton
+  5. simulation physics-based forecast from the same cells: Alexandridis cellular automaton
                 (Monte Carlo), fuel density from NDVI, non-burnable where NDVI < 0.15 (water, town, burn scar)
 
 Images: Copernicus Browser (browser.dataspace.copernicus.eu) -> Sentinel-2 L2A -> Download -> Analytical,
@@ -31,7 +33,7 @@ import urllib.parse
 import urllib.request
 import warnings
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -42,7 +44,7 @@ from firespread.agents.environment.agent import slope_aspect
 from firespread.agents.fire.agent import BAND_SUBSTITUTES, swir_fire_test
 from firespread.io.sen2fire import PIPELINE_BANDS, S2_ORDER
 
-CELL_M = 1000.0  # spread model training resolution (Next Day Wildfire Spread)
+CELL_M = 1000.0  # default grid: Next Day Wildfire Spread; a spread model's report can give another one
 BAND_RE = re.compile(r"(?<![A-Za-z0-9])B(8A|0?[1-9]|1[0-2])(?![0-9A-Za-z])", re.IGNORECASE)
 DATE_RE = re.compile(r"(20\d\d)-?(\d\d)-?(\d\d)")
 TIMEOUT_S = 20
@@ -250,10 +252,27 @@ def detect_fire(image: SatImage, fire_model: str | Path | None = None, swir2_min
 
 
 # ---------------------------------------------------------------------------------------------
-# 3. 1 km grid, weather and terrain
+# 3. grid of the spread model, weather and terrain
 # ---------------------------------------------------------------------------------------------
-def cell_factor(resolution: float) -> int:
-    return max(1, int(round(CELL_M / resolution)))
+def cell_factor(resolution: float, cell_m: float = CELL_M) -> int:
+    return max(1, int(round(cell_m / resolution)))
+
+
+def cell_label(cell_m: float) -> str:
+    return f"{cell_m / 1000:g} km" if cell_m >= 1000 else f"{cell_m:g} m"
+
+
+def model_cell_m(spread_model: str | Path | None) -> float:
+    """Grid the spread model was trained on (its report), else the default 1 km."""
+    if spread_model and Path(spread_model).exists():
+        from firespread.common.registry import report_cell_m
+
+        return report_cell_m(spread_model) or CELL_M
+    return CELL_M
+
+
+def elevation_cache_name(name: str, cell_m: float = CELL_M) -> str:
+    return f"{name}_elevation_{'1km' if cell_m == 1000 else f'{cell_m:g}m'}.npy"
 
 
 def block_reduce(a: np.ndarray, factor: int, how: str = "mean") -> np.ndarray:
@@ -302,6 +321,8 @@ class Weather:
     source: str = "manual"
     precip: float = float("nan")  # mm, daily total (NaN = unknown: the model gets its training mean)
     t2m_min: float = float("nan")  # degC, daily minimum
+    t2m_mean: float = float("nan")  # degC, daily mean (next-day forecast inputs of WildfireSpreadTS)
+    rh_mean: float = float("nan")  # %, daily mean
 
     @property
     def uv(self) -> tuple[float, float]:
@@ -347,11 +368,19 @@ def fetch_weather(lon: float, lat: float, day: date) -> Weather:
     return Weather(float(np.nanmean(speed)), float(mean_from), float(np.nanmax(hourly["temperature_2m"])),
                    float(np.nanmin(hourly["relative_humidity_2m"])), source="Open-Meteo " + ("forecast" if recent else "ERA5 archive"),
                    precip=float(np.nansum(hourly["precipitation"])) if "precipitation" in hourly else float("nan"),
-                   t2m_min=float(np.nanmin(hourly["temperature_2m"])))
+                   t2m_min=float(np.nanmin(hourly["temperature_2m"])), t2m_mean=float(np.nanmean(hourly["temperature_2m"])),
+                   rh_mean=float(np.nanmean(hourly["relative_humidity_2m"])))
+
+
+def fetch_forecast(lon: float, lat: float, day: date, days: int) -> list[Weather]:
+    """Weather of the `days` days after `day` (inputs fc_* of models trained on WildfireSpreadTS, which gives
+    the GFS forecast made on day t for day t+1). For a past image this is the weather that really came
+    (ERA5): a perfect forecast, slightly optimistic compared with a real one."""
+    return [fetch_weather(lon, lat, day + timedelta(days=d)) for d in range(1, days + 1)]
 
 
 def fetch_elevation(image: SatImage, factor: int, max_points: int = 2500) -> np.ndarray:
-    """Elevation (m) of every 1 km cell centre (Open-Meteo elevation API, Copernicus DEM 90 m)."""
+    """Elevation (m) of every cell centre (cell = factor x factor pixels) (Open-Meteo elevation API, Copernicus DEM 90 m)."""
     h, w = image.shape
     H, W = -(-h // factor), -(-w // factor)
     stride = max(1, int(np.ceil(np.sqrt(H * W / max_points))))  # big images: query fewer cells, then repeat
@@ -371,7 +400,7 @@ def fetch_elevation(image: SatImage, factor: int, max_points: int = 2500) -> np.
     return upsample(elevation, stride, (H, W))
 
 
-def elevation_cached(image: SatImage, cache_file: str | Path | None) -> np.ndarray | None:
+def elevation_cached(image: SatImage, cache_file: str | Path | None, cell_m: float = CELL_M) -> np.ndarray | None:
     """fetch_elevation, saved to `cache_file` (.npy) the first time: Open-Meteo limits requests per
     minute, hour and day, so an image is asked for once. None if it cannot be had (offline, HTTP error)."""
     if cache_file is not None and Path(cache_file).exists():
@@ -379,7 +408,7 @@ def elevation_cached(image: SatImage, cache_file: str | Path | None) -> np.ndarr
     if not image.georeferenced:
         return None
     try:
-        elevation = fetch_elevation(image, cell_factor(image.resolution))
+        elevation = fetch_elevation(image, cell_factor(image.resolution, cell_m))
     except Exception as exc:  # noqa: BLE001 - terrain is optional: analyse() notes it
         image.notes.append(f"elevation download failed ({exc}): run again later to retry.")
         return None
@@ -396,32 +425,39 @@ def elevation_cached(image: SatImage, cache_file: str | Path | None) -> np.ndarr
 class Result:
     fire_prob: np.ndarray  # (H, W) image resolution
     fire_method: str
-    factor: int  # image pixels per 1 km cell (per side)
-    layers: dict[str, np.ndarray]  # 1 km inputs of the spread model
+    factor: int  # image pixels per cell (per side)
+    layers: dict[str, np.ndarray]  # cell inputs of the spread model (weather of the image day)
     spread: list[np.ndarray]  # next-day fire probability, one (h, w) map per forecast day
     spread_method: str
     weather: Weather
     threshold: float
     notes: list[str]
     simulation: np.ndarray | None = None  # P(cell burning during the last forecast day), cellular automaton
+    cell_m: float = CELL_M  # grid of the cells (the spread model's)
+    forecast: list[Weather] = field(default_factory=list)  # weather of the next days, when the model uses it
 
     @property
     def fire_cells(self) -> np.ndarray:
         return self.layers["fire"]
 
     def summary(self) -> dict[str, Any]:
-        km2 = (CELL_M / 1000) ** 2
+        km2 = (self.cell_m / 1000) ** 2
         today = int(np.sum(np.nan_to_num(self.fire_cells) >= 0.5))
         valid = self.layers.get("valid")
         out = {
-            "cells inside the image (1 km²)": int(valid.sum()) if valid is not None else int(np.isfinite(self.fire_cells).sum()),
+            "grid": f"{cell_label(self.cell_m)} cells",
+            "cells inside the image": int(valid.sum()) if valid is not None else int(np.isfinite(self.fire_cells).sum()),
             "fire detection": self.fire_method,
             "spread forecast": self.spread_method,
-            "burning cells today (1 km²)": today,
+            "burning cells today": today,
+            "burning area today (km²)": round(today * km2, 1),
             "weather": f"{self.weather.source}: wind {self.weather.wind_speed:.1f} m/s from {self.weather.wind_from:.0f}°, "
                        f"Tmax {self.weather.t2m:.1f} °C, Tmin {self.weather.t2m_min:.1f} °C, RHmin {self.weather.rh:.0f} %, "
                        f"rain {self.weather.precip:.1f} mm",
         }
+        for d, w in enumerate(self.forecast, start=1):
+            out[f"weather day +{d}"] = (f"{w.source}: wind {w.wind_speed:.1f} m/s from {w.wind_from:.0f}°, "
+                                        f"mean {w.t2m_mean:.1f} °C, mean RH {w.rh_mean:.0f} %")
         for d, prob in enumerate(self.spread, start=1):
             mask = np.nan_to_num(prob) >= self.threshold
             out[f"day +{d}: cells on fire (km²)"] = round(float(mask.sum() * km2), 1)
@@ -436,8 +472,9 @@ class Result:
         return out
 
 
-def simulate_spread(layers: dict[str, np.ndarray], days: int, threshold: float = 0.5, config: dict[str, Any] | None = None) -> np.ndarray:
-    """Cellular-automaton forecast (simulation agent) on the 1 km layers: P(burning during the last day)."""
+def simulate_spread(layers: dict[str, np.ndarray], days: int, threshold: float = 0.5, config: dict[str, Any] | None = None,
+                    cell_m: float = CELL_M) -> np.ndarray:
+    """Cellular-automaton forecast (simulation agent) on the cell layers: P(burning during the last day)."""
     from firespread.agents.simulation.cellular_automaton import CAParams, initial_state, run_monte_carlo, spread_probabilities
 
     config = config or {}
@@ -447,8 +484,19 @@ def simulate_spread(layers: dict[str, np.ndarray], days: int, threshold: float =
     elevation = layers["elevation"]
     elevation = np.where(np.isfinite(elevation), elevation, np.nanmean(elevation) if np.isfinite(elevation).any() else 0.0)
     state0 = initial_state(layers["fire"], np.zeros_like(ndvi), burnable, threshold)
-    probs = spread_probabilities(np.zeros_like(ndvi), p_den, elevation, layers["wind_u"], layers["wind_v"], CELL_M, CAParams(**config.get("params", {})))
+    probs = spread_probabilities(np.zeros_like(ndvi), p_den, elevation, layers["wind_u"], layers["wind_v"], cell_m, CAParams(**config.get("params", {})))
     return run_monte_carlo(state0, probs, days, int(config.get("steps_per_day", 4)), int(config.get("n_runs", 30)), int(config.get("seed", 0))).active_prob
+
+
+def weather_layers(today: Weather, tomorrow: Weather, shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    """Uniform weather layers of one forecast step: the day's weather + the next day's (fc_*)."""
+    u, v = today.uv
+    full = lambda value: np.full(shape, value, np.float32)  # noqa: E731
+    return {
+        "wind_u": full(u), "wind_v": full(v), "t2m": full(today.t2m), "rh": full(today.rh),
+        "precip": full(today.precip), "t2m_min": full(today.t2m_min),
+        "fc_wind_speed": full(tomorrow.wind_speed), "fc_t2m": full(tomorrow.t2m_mean), "fc_rh": full(tomorrow.rh_mean),
+    }
 
 
 def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model: str | Path | None = None,
@@ -456,33 +504,63 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
             fire_method: str = "given", threshold: float = 0.5, days: int = 1, online: bool = True,
             spread_threshold: float = 0.5,
             swir2_min: float = 0.25, ratio: float = 1.4, simulate: bool = True, sim_config: dict[str, Any] | None = None,
-            min_fire_pixels: int = 3) -> Result:
+            min_fire_pixels: int = 3, cell_m: float | None = None, forecast: list[Weather] | None = None) -> Result:
+    """`min_fire_pixels` is per km² (per 1 km cell), scaled to the cell size; `cell_m` None = the spread model's grid;
+    `forecast` = weather of the next `days` days (fetched when the model needs it and it is not given)."""
     notes = list(image.notes)
     if fire_prob is None:
         fire_prob, fire_method = detect_fire(image, fire_model, swir2_min, ratio)
+    model = meta = None
+    if spread_model and Path(spread_model).exists():
+        from firespread.common.nn import load_checkpoint
 
-    factor = cell_factor(image.resolution)
+        model, meta = load_checkpoint(spread_model)
+    cell_m = float(cell_m or model_cell_m(spread_model))
+
+    factor = cell_factor(image.resolution, cell_m)
     # a cell is analysed only if at least half of it is inside the image (swath edges, no-data borders)
     valid = block_reduce(np.isfinite(fire_prob).astype(np.float32), factor, "mean") >= 0.5
     fire_px = np.where(np.isnan(fire_prob), np.nan, (fire_prob >= threshold).astype(np.float32))
     n_fire = block_reduce(fire_px, factor, "mean") * factor**2  # fire pixels per cell (valid pixels only)
+    needed = min(max(1.0, min_fire_pixels * (cell_m / 1000) ** 2), factor**2)
     with np.errstate(invalid="ignore"):
-        fire = np.where(valid, (np.nan_to_num(n_fire) >= min(min_fire_pixels, factor**2) - 1e-3), np.nan).astype(np.float32)
+        fire = np.where(valid, (np.nan_to_num(n_fire) >= needed - 1e-3), np.nan).astype(np.float32)
     with np.errstate(divide="ignore", invalid="ignore"):
         nir, red = image.band("B8"), image.band("B4")
         ndvi = np.clip((nir - red) / (nir + red), -1, 1)
     ndvi = np.where(valid, block_reduce(ndvi, factor, "mean"), np.nan).astype(np.float32)
     shape = fire.shape
+    size_km = cell_m / 1000
     if not valid.all():
         notes.append(f"{(~valid).sum()} of {valid.size} cells are outside the image (no data): not forecast.")
-    if min(shape) < 8:
-        notes.append(f"the image covers only {shape[0]} x {shape[1]} km: the spread model was trained on 64 x 64 km tiles.")
+    if min(shape) * size_km < 8:
+        notes.append(f"the image covers only {shape[0] * size_km:.0f} x {shape[1] * size_km:.0f} km: "
+                     "the spread models were trained on tiles of 64 km or more.")
 
+    center = image.center_lonlat()
     if weather is None:
-        center = image.center_lonlat()
         if not (online and center and image.date):
             raise ValueError("weather is needed: give it by hand, or use a georeferenced image with a date and internet access")
         weather = fetch_weather(*center, image.date)
+    uses_forecast = meta is not None and any(n.startswith("fc_") for n in meta["inputs"])
+    if uses_forecast and not forecast:
+        try:
+            if not (online and center and image.date):
+                raise ValueError("offline or no place / date")
+            forecast = fetch_forecast(*center, image.date, days)
+        except Exception as exc:  # noqa: BLE001 - fall back on "the weather stays the same"
+            notes.append(f"no next-day weather ({exc}): the weather of the image day is used for the following days.")
+            forecast = []
+    forecast = list(forecast or [])
+    if uses_forecast:
+        # missing values (manual weather) -> the closest thing the day gives
+        forecast = forecast + [weather] * (days - len(forecast))
+        forecast = [replace(w, t2m_mean=w.t2m_mean if np.isfinite(w.t2m_mean) else w.t2m - 6.0,  # mean ~ max - 6 degC
+                            rh_mean=w.rh_mean if np.isfinite(w.rh_mean) else w.rh + 15.0) for w in forecast]
+
+    if elevation is not None and elevation.shape != shape:
+        notes.append(f"the elevation given is {elevation.shape}, the {cell_label(cell_m)} grid is {shape}: not used.")
+        elevation = None
     if elevation is None and online and image.georeferenced:
         try:
             elevation = fetch_elevation(image, factor)
@@ -493,46 +571,51 @@ def analyse(image: SatImage, fire_model: str | Path | None = None, spread_model:
         notes.append("no elevation: the spread model gets the training mean (flat terrain).")
     known = np.isfinite(elevation)
     slope = np.full(shape, np.nan, np.float32)
+    aspect_sin = aspect_cos = np.zeros(shape, np.float32)
     if known.any():
-        slope, _ = slope_aspect(np.where(known, elevation, np.nanmean(elevation)), CELL_M)
+        slope, aspect = slope_aspect(np.where(known, elevation, np.nanmean(elevation)), cell_m)
         slope[~known] = np.nan
+        aspect = np.radians(aspect)
+        aspect_sin, aspect_cos = np.nan_to_num(np.sin(aspect)), np.nan_to_num(np.cos(aspect))  # 0 = flat, as in training
 
-    u, v = weather.uv
     layers = {
         "fire": fire,
-        "wind_u": np.full(shape, u, np.float32),
-        "wind_v": np.full(shape, v, np.float32),
-        "t2m": np.full(shape, weather.t2m, np.float32),
-        "rh": np.full(shape, weather.rh, np.float32),
+        **weather_layers(weather, forecast[0] if forecast else weather, shape),
         "elevation": elevation.astype(np.float32),
         "slope": slope.astype(np.float32),
+        "aspect_sin": aspect_sin.astype(np.float32),
+        "aspect_cos": aspect_cos.astype(np.float32),
         "ndvi": ndvi,
-        "precip": np.full(shape, weather.precip, np.float32),
-        "t2m_min": np.full(shape, weather.t2m_min, np.float32),
+        "fire_prev1": np.zeros(shape, np.float32),  # one image: earlier days are unknown
+        "fire_prev2": np.zeros(shape, np.float32),
         "valid": valid.astype(np.float32),
     }
 
     spread: list[np.ndarray] = []
-    if spread_model and Path(spread_model).exists():
-        from firespread.common.nn import load_checkpoint, predict_proba
+    if model is not None:
+        from firespread.common.nn import predict_proba
 
-        model, meta = load_checkpoint(spread_model)
         current = {name: fill_nearest(a, valid) if name in ("ndvi", "elevation", "slope") else a for name, a in layers.items()}
         current["fire"] = np.nan_to_num(fire)
-        for _ in range(days):
+        days_weather = [weather] + forecast
+        for d in range(days):
+            if uses_forecast:  # step d: weather of day d, forecast of day d+1
+                current.update(weather_layers(days_weather[d], days_weather[min(d + 1, len(days_weather) - 1)], shape))
             prob = predict_proba(model, np.stack([current[n] for n in meta["inputs"]]), meta.get("mean"), meta.get("std"))
             prob = np.where(valid, prob, np.nan).astype(np.float32)
             spread.append(prob)
+            current["fire_prev2"], current["fire_prev1"] = current["fire_prev1"], current["fire"]
             current["fire"] = (np.nan_to_num(prob) >= spread_threshold).astype(np.float32)
         spread_method = "spread U-Net"
     else:
         spread = [fire] * days
         spread_method = "persistence (no spread model)"
-    simulation = simulate_spread(layers, days, 0.5, sim_config) if simulate else None  # fire cells are 0 / 1
+    simulation = simulate_spread(layers, days, 0.5, sim_config, cell_m) if simulate else None  # fire cells are 0 / 1
     if simulation is not None:
         simulation = np.where(valid, simulation, np.nan).astype(np.float32)
     # `threshold` is for fire pixels (fire U-Net); the forecast maps are read with `spread_threshold`
-    return Result(fire_prob, fire_method, factor, layers, spread, spread_method, weather, spread_threshold, notes, simulation)
+    return Result(fire_prob, fire_method, factor, layers, spread, spread_method, weather, spread_threshold, notes, simulation,
+                  cell_m, forecast if uses_forecast else [])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -544,7 +627,7 @@ def stretch(rgb: np.ndarray) -> np.ndarray:
 
 
 def figure(image: SatImage, result: Result, day: int = 1):
-    """Panels: true colour, infrared, fire probability, 1 km inputs, forecast, simulation (when run)."""
+    """Panels: true colour, infrared, fire probability, cell inputs, forecast, simulation (when run)."""
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
 
@@ -571,7 +654,7 @@ def figure(image: SatImage, result: Result, day: int = 1):
     axes[3].contour(np.nan_to_num(result.fire_cells), levels=[0.5], colors="red", linewidths=1.0)
     h, w = result.fire_cells.shape
     axes[3].quiver([w / 2], [h / 2], [result.weather.uv[0]], [result.weather.uv[1]], color="black", scale=40, width=0.02)
-    axes[3].set_title("1 km cells: NDVI, fire, wind")
+    axes[3].set_title(f"{cell_label(result.cell_m)} cells: NDVI, fire, wind")
 
     for ax, (title, prob) in zip(axes[4:], forecasts):
         big = upsample(prob, result.factor, shape)

@@ -38,7 +38,7 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.5, help="fire U-Net probability that makes a pixel fire (eval_fire_1km.py)")
     parser.add_argument("--spread-threshold", type=float, default=None,
                         help="forecast probability that makes a cell burning tomorrow (default: best_val_threshold of <spread-model>.json, else 0.5)")
-    parser.add_argument("--min-fire-pixels", type=int, default=3, help="fire pixels needed to call a 1 km cell burning")
+    parser.add_argument("--min-fire-pixels", type=int, default=3, help="fire pixels per km² needed to call a cell burning (scaled to the spread model's grid)")
     parser.add_argument("--wind-speed", type=float, default=None, help="m/s (manual weather: give all four)")
     parser.add_argument("--wind-from", type=float, default=None, help="deg, direction the wind comes from (0 = north)")
     parser.add_argument("--t2m", type=float, default=None, help="daily max temperature, degC")
@@ -65,8 +65,9 @@ def main() -> None:
         spread_threshold = float(json.loads(report.read_text()).get("best_val_threshold", 0.5)) if report.exists() else 0.5
 
     # elevation is fetched once per image and kept next to it (Open-Meteo limits requests per minute / hour / day)
-    elev_cache = Path(args.files[0]).resolve().parent / f"{image.name}_elevation_1km.npy"
-    elevation = ip.elevation_cached(image, elev_cache) if elev_cache.exists() or not args.offline else None
+    cell_m = ip.model_cell_m(resolve_path(args.spread_model))  # grid of the spread model (1 km NDWS, 375 m WildfireSpreadTS)
+    elev_cache = Path(args.files[0]).resolve().parent / ip.elevation_cache_name(image.name, cell_m)
+    elevation = ip.elevation_cached(image, elev_cache, cell_m) if elev_cache.exists() or not args.offline else None
 
     print(f"Image {image.name}: {image.shape[0]} x {image.shape[1]} px at {image.resolution:.1f} m, bands {sorted(image.bands)}, "
           f"date {image.date}, centre {image.center_lonlat()}")

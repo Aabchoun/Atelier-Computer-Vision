@@ -5,8 +5,9 @@
     # on the VM, then on the laptop:  ssh -L 8501:localhost:8501 <user>@<vm>   and open http://localhost:8501
 
 The chain is the one of scripts/analyse_image.py (firespread/image_pipeline.py):
-  Sentinel-2 L2A image -> fire U-Net (10 m) -> 1 km cells (fire, NDVI) + weather and terrain of that place and day
-  (Open-Meteo) -> spread U-Net (day +1 ...) and the cellular-automaton simulation -> one figure.
+  Sentinel-2 L2A image -> fire U-Net (10 m) -> cells of the spread model's grid (1 km NDWS / 375 m WildfireSpreadTS:
+  fire, NDVI) + weather, next-day weather and terrain of that place (Open-Meteo) -> spread U-Net (day +1 ...) and the
+  cellular-automaton simulation -> one figure.
 
 Nothing is fixed in the code: the models are the checkpoints found in `demo.models_dir`, their role comes from
 their inputs, thresholds come from configs/default.yaml (`demo:`) or from each model's validation report.
@@ -66,9 +67,9 @@ def choose_model(models: list, kind: str, default: str | None, label: str, basel
     names = [m.name for m in usable]
     index = names.index(default) + 1 if default in names else (1 if usable else 0)
     choice = st.sidebar.selectbox(label, options, index=index, format_func=lambda m: baseline if m is None else m.label())
-    skipped = [m.name for m in models if m.kind == kind and not m.usable]
+    skipped = [f"{m.name} (needs {', '.join(m.missing)})" for m in models if m.kind == kind and not m.usable]
     if skipped:
-        st.sidebar.caption(f"Not usable on the 1 km pipeline grid yet: {', '.join(skipped)}")
+        st.sidebar.caption(f"Not usable on a single image: {'; '.join(skipped)}")
     return choice
 
 
@@ -96,8 +97,8 @@ def fingerprint(parts: list[tuple[str, int, bytes]]) -> str:
     return h.hexdigest()[:16]
 
 
-def select_input() -> tuple[str, list, Path | None] | None:
-    """-> (key, sources for read_image, elevation cache file) or None."""
+def select_input() -> tuple[str, list, Path, str] | None:
+    """-> (key, sources for read_image, folder of the elevation cache, name used in its file name) or None."""
     folder = resolve_path(DEMO["images_dir"])
     prepared = prepared_images(folder)
     tab_ready, tab_upload = st.tabs([f"Prepared images ({len(prepared)})", "Upload an image"])
@@ -116,12 +117,11 @@ def select_input() -> tuple[str, list, Path | None] | None:
     if uploads:
         parts = [(u.name, u.size, u.getvalue()[:65536]) for u in uploads]
         key = "upload-" + fingerprint(parts)
-        cache_file = resolve_path(DEMO["cache_dir"]) / f"{key}_elevation_1km.npy"
-        return key, [(u.name, u.getvalue()) for u in uploads], cache_file
+        return key, [(u.name, u.getvalue()) for u in uploads], resolve_path(DEMO["cache_dir"]), key
     if use_ready:
         files = prepared[name]
         key = "folder-" + fingerprint([(str(f), f.stat().st_size, str(f.stat().st_mtime).encode()) for f in files])
-        return key, files, folder / name / f"{name}_elevation_1km.npy"
+        return key, files, folder / name, name
     return None
 
 
@@ -143,29 +143,30 @@ def detect(key: str, model_path: str | None, model_stamp: float, _image):
 
 
 @st.cache_data(show_spinner="Weather and terrain for this place and day (Open-Meteo)…", max_entries=16)
-def environment(key: str, day: date, cache_file: str | None, _image):
-    """-> (weather or None, elevation or None, notes)."""
-    notes, weather = [], None
+def environment(key: str, day: date, days: int, cell_m: float, cache_file: str, _image):
+    """-> (weather of the day or None, weather of the next `days` days, elevation of the cells or None, notes)."""
+    notes, weather, forecast = [], None, []
     center = _image.center_lonlat()
     if center and day:
         try:
             weather = ip.fetch_weather(*center, day)
+            forecast = ip.fetch_forecast(*center, day, days)
         except Exception as exc:  # noqa: BLE001 - the user can type the weather
             notes.append(f"weather download failed ({exc}): set it by hand in the sidebar.")
     image = copy.copy(_image)
     image.notes = []
-    elevation = ip.elevation_cached(image, cache_file)
-    return weather, elevation, notes + image.notes
+    elevation = ip.elevation_cached(image, cache_file, cell_m)
+    return weather, forecast, elevation, notes + image.notes
 
 
 @st.cache_data(show_spinner="Forecasting the spread…", max_entries=32)
-def run_analysis(key: str, fire_key: tuple, spread_path: str | None, spread_stamp: float, weather: ip.Weather,
-                 threshold: float, min_pixels: int, spread_threshold: float, days: int, _image, _fire, _elevation):
+def run_analysis(key: str, fire_key: tuple, spread_path: str | None, spread_stamp: float, weather: ip.Weather, forecast: list,
+                 cell_m: float, threshold: float, min_pixels: int, spread_threshold: float, days: int, _image, _fire, _elevation):
     """-> (figures as PNG bytes, one per forecast day, summary, notes)."""
     prob, method, fire_notes = _fire
     image = copy.copy(_image)
     image.notes = list(_image.notes) + fire_notes
-    result = ip.analyse(image, spread_model=spread_path, weather=weather, elevation=_elevation, fire_prob=prob.copy(),
+    result = ip.analyse(image, spread_model=spread_path, weather=weather, forecast=forecast, cell_m=cell_m, elevation=_elevation, fire_prob=prob.copy(),
                         fire_method=method, threshold=threshold, min_fire_pixels=min_pixels, spread_threshold=spread_threshold,
                         days=days, online=False, swir2_min=FIRE_CFG["swir2_min"], ratio=FIRE_CFG["ratio_min"], sim_config=SIM_CFG)
     pngs = []
@@ -202,7 +203,8 @@ def weather_controls(base: ip.Weather | None) -> ip.Weather:
 
 def main() -> None:
     st.title("🔥 Wildfire: active fire now and tomorrow's spread")
-    st.caption("One Sentinel-2 image in → fire detection (10 m) → 1 km cells + weather and terrain → spread forecast → one figure.")
+    st.caption("One Sentinel-2 image in → fire detection (10 m) → cells of the spread model's grid + weather and terrain "
+               "→ spread forecast → one figure.")
 
     # --- sidebar: models and decision thresholds --------------------------------------------
     models_dir = resolve_path(DEMO["models_dir"])
@@ -213,7 +215,8 @@ def main() -> None:
 
     st.sidebar.header("Decisions")
     threshold = st.sidebar.slider("Fire probability of a 10 m pixel", 0.05, 0.95, float(DEMO["fire_threshold"]), 0.05)
-    min_pixels = int(st.sidebar.number_input("Fire pixels that make a 1 km cell burn", 1, 10000, int(DEMO["min_fire_pixels"]), 100))
+    min_pixels = int(st.sidebar.number_input("Fire pixels per km² that make a cell burn", 1, 10000, int(DEMO["min_fire_pixels"]), 100,
+                                             help="10 m fire pixels per km², scaled to the cell size of the spread model"))
     default_spread = DEMO.get("spread_threshold") or (spread_model.threshold if spread_model and spread_model.threshold else 0.5)
     spread_threshold = st.sidebar.slider("Forecast probability of a burning cell", 0.05, 0.95, float(default_spread), 0.05,
                                          key=f"st-{spread_model.name if spread_model else 'none'}")
@@ -224,7 +227,7 @@ def main() -> None:
     chosen = select_input()
     if chosen is None:
         return
-    key, sources, elev_file = chosen
+    key, sources, elev_folder, elev_name = chosen
     try:
         image = load_image(key, sources)
     except Exception as exc:  # noqa: BLE001 - tell the user why
@@ -242,17 +245,18 @@ def main() -> None:
     # --- 2. pipeline --------------------------------------------------------------------------
     stamp = lambda m: m.path.stat().st_mtime if m else 0.0  # noqa: E731
     fire = detect(key, str(fire_model.path) if fire_model else None, stamp(fire_model), image)
-    weather, elevation, env_notes = environment(key, day, str(elev_file) if elev_file else None, image)
+    cell_m = spread_model.cell_m if spread_model and spread_model.cell_m else ip.CELL_M  # the grid follows the spread model
+    elev_file = elev_folder / ip.elevation_cache_name(elev_name, cell_m)
+    weather, forecast, elevation, env_notes = environment(key, day, days, cell_m, str(elev_file), image)
     weather = weather_controls(weather)
     pngs, summary, notes = run_analysis(
         key, (str(fire_model.path) if fire_model else None, stamp(fire_model)), str(spread_model.path) if spread_model else None,
-        stamp(spread_model), weather, threshold, min_pixels, spread_threshold, days, image, fire, elevation)
+        stamp(spread_model), weather, forecast, cell_m, threshold, min_pixels, spread_threshold, days, image, fire, elevation)
 
     # --- 3. result ----------------------------------------------------------------------------
     st.subheader("2 · Result")
-    today = summary.get("burning cells today (1 km²)", 0)
     m = st.columns(4)
-    m[0].metric("Burning now", f"{today} km²")
+    m[0].metric("Burning now", f"{summary.get('burning area today (km²)', 0):.0f} km²", summary.get("grid"), delta_color="off")
     m[1].metric(f"Burning on day +{days}", f"{summary.get(f'day +{days}: cells on fire (km²)', 0):.0f} km²")
     m[2].metric(f"New on day +{days}", f"{summary.get(f'day +{days}: new cells (km²)', 0):.0f} km²")
     sim_key = next((k for k in summary if k.startswith("simulation")), None)
@@ -261,7 +265,7 @@ def main() -> None:
     shown = st.select_slider("Forecast day", list(range(1, days + 1)), value=days) if days > 1 else 1
     st.image(pngs[shown - 1])
     st.download_button("Download the figure (PNG)", pngs[shown - 1], file_name=f"{image.name}_day{shown}_forecast.png", mime="image/png")
-    st.caption("Red outline = fire now (1 km cells). Spread panel: colour = probability of burning, "
+    st.caption(f"Red outline = fire now ({summary.get('grid')}). Spread panel: colour = probability of burning, "
                "yellow = new cells forecast to burn. Arrow = wind direction.")
 
     with st.expander("Details: weather, models, notes"):

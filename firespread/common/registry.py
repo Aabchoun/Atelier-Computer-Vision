@@ -4,8 +4,9 @@ A checkpoint (*.pt written by save_checkpoint) knows its inputs, so its role fol
   * fire detection: Sentinel-2 bands only (B2, B8A, B12, ...)
   * spread forecast: a "fire" layer + weather / terrain layers
 The report written next to it (<name>.json) gives the test metrics and the decision threshold chosen
-on the validation split; a spread model trained on another grid than the image pipeline's (e.g. the
-375 m WildfireSpreadTS model while the pipeline works on 1 km cells) is listed as not usable yet.
+on the validation split, and the grid it was trained on (1 km Next Day Wildfire Spread, 375 m
+WildfireSpreadTS): the image pipeline works on the grid of the spread model it is given. A spread model
+is usable when the pipeline can build all its inputs from one image + Open-Meteo (no US-only layers).
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-PIPELINE_CELL_M = 1000.0
+# layers firespread/image_pipeline.analyse can build anywhere (Sentinel-2 + Open-Meteo weather / terrain)
+PIPELINE_LAYERS = frozenset({
+    "fire", "wind_u", "wind_v", "t2m", "t2m_min", "rh", "precip", "elevation", "slope", "aspect_sin", "aspect_cos",
+    "ndvi", "fc_wind_speed", "fc_t2m", "fc_rh", "fire_prev1", "fire_prev2",
+})
 
 
 @dataclass(frozen=True)
@@ -35,15 +40,21 @@ class ModelInfo:
     @property
     def usable(self) -> bool:
         if self.kind == "spread":
-            return self.cell_m in (None, PIPELINE_CELL_M)
+            return not self.missing
         return self.kind == "fire"
+
+    @property
+    def missing(self) -> list[str]:
+        """Inputs of a spread model the image pipeline cannot build."""
+        return [n for n in self.inputs if n not in PIPELINE_LAYERS] if self.kind == "spread" else []
 
     def label(self) -> str:
         score = self.test.get("f1")
         extra = f"test F1 {score:.3f}" if isinstance(score, (int, float)) else "no report"
         if self.members:
             extra += f", {self.members} models averaged"
-        return f"{self.name} ({len(self.inputs)} inputs, {extra})"
+        grid = f"{self.cell_m:g} m, " if self.kind == "spread" and self.cell_m else ""
+        return f"{self.name} ({grid}{len(self.inputs)} inputs, {extra})"
 
 
 def _kind(inputs: list[str]) -> str:
@@ -52,6 +63,16 @@ def _kind(inputs: list[str]) -> str:
     if "fire" in inputs:
         return "spread"
     return "unknown"
+
+
+def report_cell_m(path: str | Path) -> float | None:
+    """Grid (m) a spread model was trained on, from its report <name>.json (None = unknown)."""
+    report_path = Path(path).with_suffix(".json")
+    if not report_path.exists():
+        return None
+    report = json.loads(report_path.read_text())
+    cell = report.get("pixel_m") or (1000.0 if report.get("dataset") == "next_day_wildfire_spread" else None)
+    return float(cell) if cell else None
 
 
 def describe(path: str | Path) -> ModelInfo:
@@ -66,10 +87,9 @@ def describe(path: str | Path) -> ModelInfo:
     tests = report.get("test") or {}
     if isinstance(tests, dict):  # train_*.py reports: {"unet@0.5": {...}, ...}
         test.update(next((m for k, m in tests.items() if k.startswith("unet@0.5")), {}))
-    cell = report.get("pixel_m") or (1000.0 if report.get("dataset") == "next_day_wildfire_spread" else None)
     threshold = report.get("best_val_threshold")
     return ModelInfo(path, _kind(inputs), tuple(inputs), float(threshold) if threshold is not None else None,
-                     test, float(cell) if cell else None, int(ckpt.get("members") or 0))
+                     test, report_cell_m(path), int(ckpt.get("members") or 0))
 
 
 def discover(folder: str | Path) -> list[ModelInfo]:
